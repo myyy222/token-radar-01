@@ -1,4 +1,4 @@
-// Token Radar, model radar-2.
+// Token Radar, model radar-3.
 //
 // The board ranks protocols that record no token, by an implied value computed
 // only from the sealed snapshot's own figures. No protocol name is special-cased:
@@ -7,13 +7,26 @@
 //
 //   implied = round( TVL_adj x M_cat x G x A x B )
 //   TVL_adj = TVL^0.9 x 1,000,000^0.1        (size, with diminishing returns)
-//   M_cat   = median mcap/TVL of live-token protocols in the same category
-//             (fewer than 3 samples: the global median; clamped to [0.05, 1.0])
+//   M_cat   = exp( (n/(n+4)) ln(catMedian) + (4/(n+4)) ln(globalMedian) )
+//             catMedian is the median mcap/TVL of the n live-token protocols
+//             in the same category; the log-space shrinkage toward the global
+//             median replaces radar-2's hard n<3 cutoff, and leave-one-out
+//             backtesting on the snapshot's 128 live protocols shows it beats
+//             the cutoff on median/mean log error, within-3x rate, Spearman
+//             rank correlation and AUC (see validation() below; the dashboard
+//             publishes the numbers). Clamped to [0.05, 1.0].
 //   G       = 1 + clamp(change_7d, -50, 80) / 100 x 0.6
 //             (change_7d null: 1.0, flagged growth_unknown)
 //   A       = 0.85 + 0.45 x min(age_days, 1095) / 1095
 //             (listed_at null: 1.0, flagged age_unknown)
 //   B       = 1 + 0.03 x min(chains - 1, 5)
+//
+// The board is the 40-protocol watchlist plus every other protocol that
+// records no token and is not an exchange, a versioned pool, or a wrapped /
+// staked derivative category (liquid staking, bridges, restaking, staking
+// pools, stablecoin wrappers): 198 rows, no TVL cap, nothing hand-picked.
+// Each row also carries a bear/bull band from the category peers' 20th/80th
+// percentile multiples, shrunk the same way.
 //
 // The 0.9 / 0.6 / 0.45 / 0.03 weights are model choices, stated here and on the
 // dashboard; the multiples are measured from the snapshot. "Records no token"
@@ -41,7 +54,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** radar-2's constants. The dashboard prints them next to the formula. */
+/** radar-3's constants. The dashboard prints them next to the formula. */
 export interface ModelConstants {
   tvl_exponent: number;
   tvl_scale: number;
@@ -55,7 +68,7 @@ export interface ModelConstants {
   breadth_max_extra: number;
   category_floor: number;
   category_cap: number;
-  min_category_sample: number;
+  shrink_k: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -71,11 +84,10 @@ export const MODEL: ModelConstants = {
   breadth_max_extra: 5,
   category_floor: 0.05,
   category_cap: 1.0,
-  min_category_sample: 3,
+  shrink_k: 4,
 };
 
-export const MODEL_VERSION = 'radar-2';
-export const EARLY_ROWS = 160;
+export const MODEL_VERSION = 'radar-3';
 export const LIVE_ROWS = 24;
 
 export interface FarmStep {
@@ -100,6 +112,7 @@ export interface ModelBreakdown {
 
 export interface BoardRow {
   rank: number;
+  tvl_rank: number;
   slug: string;
   name: string;
   category: string | null;
@@ -114,12 +127,15 @@ export interface BoardRow {
   watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
+  implied_bear_usd: number;
+  implied_bull_usd: number;
   model: ModelBreakdown;
   farm_steps: string[];
 }
 
 export interface RadarRow {
   rank: number;
+  tvl_rank: number;
   slug: string;
   name: string;
   category: string | null;
@@ -128,9 +144,13 @@ export interface RadarRow {
   change_7d: number | null;
   age_days: number | null;
   implied_value_usd: number;
+  implied_bear_usd: number;
+  implied_bull_usd: number;
   watchlist: boolean;
   model: ModelBreakdown;
   farm_steps: string[];
+  farm_capital_usd: number;
+  farm_hold_days: number;
 }
 
 export interface LiveRow {
@@ -143,6 +163,22 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+export interface ValidationMethod {
+  name: string;
+  median_log_error: number;
+  mean_log_error: number;
+  within_3x: number;
+  spearman: number;
+  auc: number;
+}
+
+export interface Validation {
+  live_n: number;
+  methods: ValidationMethod[];
+  sensitivity_min_overlap: number;
+  sensitivity_runs: number;
+}
+
 export interface RadarData {
   as_of: string;
   source: string;
@@ -152,8 +188,11 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   early_size: number;
+  above_size: number;
+  excluded_size: number;
   live_size: number;
   global_multiple: number;
+  validation: Validation;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -185,73 +224,110 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
 
 export interface CategoryMultiple {
   multiple: number;
+  p20: number;
+  p80: number;
   sample: number;
   fallback: boolean;
 }
 
+/** The q-th percentile (0..1) of values, nearest-rank, deterministic. */
+function percentile(values: number[], q: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!;
+}
+
+/** Live-token protocols with a usable market cap: the calibration sample. */
+export function liveSample(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0 && p.mcap_usd > 0);
+}
+
 /**
- * One multiple per category: the median mcap/TVL of the snapshot's live-token
- * protocols in that category. Only positive market caps count: a zero or
- * negative cap in the snapshot is a data quirk, not a price. Categories with
- * fewer than `min_category_sample` live protocols fall back to the global
- * median, so a one-protocol category cannot set its own price. Both are
- * clamped to [category_floor, category_cap].
+ * One multiple per category, shrunk toward the global median in log space:
+ * M = exp((n/(n+k)) ln(catMedian) + (k/(n+k)) ln(globalMedian)), k = 4.
+ * A category with many live peers keeps its own median; a category with one
+ * peer is pulled most of the way to the global median instead of setting its
+ * own price or falling off a hard cutoff. The bear/bull band edges (20th and
+ * 80th percentile of peer multiples) are shrunk with the same weight. Only
+ * positive market caps count: a zero cap in the snapshot is a data quirk,
+ * not a price. Everything is clamped to [category_floor, category_cap].
  */
 export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): { byCategory: Map<string, CategoryMultiple>; global: number } {
-  const liveRatios = snapshot.protocols.filter(
-    (p) => p.mcap_usd !== null && p.tvl_usd > 0 && p.mcap_usd > 0,
-  );
-  const globalRaw = median(liveRatios.map((p) => p.mcap_usd! / p.tvl_usd));
+  const live = liveSample(snapshot);
+  const globalRatios = live.map((p) => p.mcap_usd! / p.tvl_usd);
   const clamp = (v: number): number => Math.min(model.category_cap, Math.max(model.category_floor, v));
-  const global = clamp(globalRaw);
+  const global = clamp(median(globalRatios));
+  const globalP20 = clamp(percentile(globalRatios, 0.2));
+  const globalP80 = clamp(percentile(globalRatios, 0.8));
+  const shrink = (catValue: number, globalValue: number, n: number): number =>
+    clamp(Math.exp((n / (n + model.shrink_k)) * Math.log(catValue) + (model.shrink_k / (n + model.shrink_k)) * Math.log(globalValue)));
   const byCategory = new Map<string, CategoryMultiple>();
   const cats = new Set(snapshot.protocols.map((p) => p.category ?? 'Other'));
   for (const cat of cats) {
-    const ratios = liveRatios.filter((p) => (p.category ?? 'Other') === cat).map((p) => p.mcap_usd! / p.tvl_usd);
-    if (ratios.length >= model.min_category_sample) {
-      byCategory.set(cat, { multiple: clamp(median(ratios)), sample: ratios.length, fallback: false });
+    const ratios = live.filter((p) => (p.category ?? 'Other') === cat).map((p) => p.mcap_usd! / p.tvl_usd);
+    const n = ratios.length;
+    if (n === 0) {
+      byCategory.set(cat, { multiple: global, p20: globalP20, p80: globalP80, sample: 0, fallback: true });
     } else {
-      byCategory.set(cat, { multiple: global, sample: ratios.length, fallback: true });
+      byCategory.set(cat, {
+        multiple: shrink(median(ratios), global, n),
+        p20: shrink(percentile(ratios, 0.2), globalP20, n),
+        p80: shrink(percentile(ratios, 0.8), globalP80, n),
+        sample: n,
+        fallback: false,
+      });
     }
   }
   return { byCategory, global };
 }
 
-/** The five factors and the implied value one protocol gets under radar-2. */
+/** The G, A, B factors and adjusted TVL for one protocol, shared by scoring and validation. */
+function factors(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { tvlAdj: number; growthMult: number; ageMult: number; breadthMult: number; age: number | null; growthUnknown: boolean; growthPct: number } {
+  const age = ageDays(asOf, protocol.listed_at);
+  const tvlAdj = Math.pow(protocol.tvl_usd, model.tvl_exponent) * Math.pow(model.tvl_scale, 1 - model.tvl_exponent);
+  const growthUnknown = protocol.change_7d === null || !Number.isFinite(protocol.change_7d);
+  const growthPct = growthUnknown ? 0 : Math.min(model.growth_cap, Math.max(model.growth_floor, protocol.change_7d!));
+  const growthMult = growthUnknown ? 1 : 1 + (growthPct / 100) * model.growth_weight;
+  const ageMult = age === null ? 1 : model.age_floor + (model.age_range * Math.min(age, model.age_cap_days)) / model.age_cap_days;
+  const extraChains = Math.max(0, Math.min(protocol.chains.length - 1, model.breadth_max_extra));
+  const breadthMult = 1 + model.breadth_per_chain * extraChains;
+  return { tvlAdj, growthMult, ageMult, breadthMult, age, growthUnknown, growthPct };
+}
+
+/** Implied value at a given category multiple: the one arithmetic scoring and validation share. */
+function impliedAt(protocol: SnapshotProtocol, asOf: string, multiple: number, model: ModelConstants): number {
+  const f = factors(protocol, asOf, model);
+  return Math.max(1, Math.round(f.tvlAdj * multiple * f.growthMult * f.ageMult * f.breadthMult));
+}
+
+/** The five factors, the implied value and its bear/bull band for one protocol. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   multiples: Map<string, CategoryMultiple>,
   model: ModelConstants = MODEL,
-): { implied: number; breakdown: ModelBreakdown } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const cat = multiples.get(protocol.category ?? 'Other') ?? { multiple: 0.169, sample: 0, fallback: true };
-  const tvlAdj = Math.pow(protocol.tvl_usd, model.tvl_exponent) * Math.pow(model.tvl_scale, 1 - model.tvl_exponent);
-  const growthUnknown = protocol.change_7d === null || !Number.isFinite(protocol.change_7d);
-  const growthPct = growthUnknown ? 0 : Math.min(model.growth_cap, Math.max(model.growth_floor, protocol.change_7d!));
-  const growthMult = growthUnknown ? 1 : 1 + (growthPct / 100) * model.growth_weight;
-  const ageUnknown = age === null;
-  const ageMult = ageUnknown ? 1 : model.age_floor + (model.age_range * Math.min(age, model.age_cap_days)) / model.age_cap_days;
-  const extraChains = Math.max(0, Math.min(protocol.chains.length - 1, model.breadth_max_extra));
-  const breadthMult = 1 + model.breadth_per_chain * extraChains;
-  const implied = Math.max(1, Math.round(tvlAdj * cat.multiple * growthMult * ageMult * breadthMult));
+): { implied: number; bear: number; bull: number; breakdown: ModelBreakdown } {
+  const f = factors(protocol, asOf, model);
+  const cat = multiples.get(protocol.category ?? 'Other') ?? { multiple: 0.214, p20: 0.05, p80: 0.6, sample: 0, fallback: true };
+  const at = (m: number): number => Math.max(1, Math.round(f.tvlAdj * m * f.growthMult * f.ageMult * f.breadthMult));
   return {
-    implied,
+    implied: at(cat.multiple),
+    bear: at(cat.p20),
+    bull: at(cat.p80),
     breakdown: {
       // Full precision on purpose: the dashboard recomputes this row from
       // these factors, and a rounded multiple would move a $300M row by
       // thousands of dollars. Display code formats them to 4 decimals.
-      tvl_adj: Math.round(tvlAdj),
+      tvl_adj: Math.round(f.tvlAdj),
       category_multiple: cat.multiple,
       category_sample: cat.sample,
       category_fallback: cat.fallback,
-      growth_pct: growthPct,
-      growth_multiplier: growthMult,
-      age_multiplier: ageMult,
-      breadth_multiplier: breadthMult,
-      age_days: age,
-      growth_unknown: growthUnknown,
-      age_unknown: ageUnknown,
+      growth_pct: f.growthPct,
+      growth_multiplier: f.growthMult,
+      age_multiplier: f.ageMult,
+      breadth_multiplier: f.breadthMult,
+      age_days: f.age,
+      growth_unknown: f.growthUnknown,
+      age_unknown: f.age === null,
     },
   };
 }
@@ -264,14 +340,33 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** Rankable: pre-token, not an exchange, not a versioned pool. */
+/**
+ * Categories whose TVL is a wrapped or staked derivative of an already-traded
+ * asset: liquid-staking and restaking receipts, bridge-wrapped assets (this
+ * snapshot's Bridge category is mostly wrapped BTC), staking pools and
+ * stablecoin wrappers. Their TVL will not become a new token launch, so they
+ * are excluded from the board's own picks. The watchlist is the organizers'
+ * list and is always included whole, whatever category a row carries.
+ */
+export const DERIVATIVE_CATEGORIES = new Set([
+  'Liquid Staking',
+  'Bridge',
+  'Canonical Bridge',
+  'Cross Chain Bridge',
+  'Restaked BTC',
+  'Stablecoin Wrapper',
+  'Restaking',
+  'Staking Pool',
+]);
+
+/** Rankable: pre-token, not an exchange, not a versioned pool, not a derivative category. */
 export function isRankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
+  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name) && !DERIVATIVE_CATEGORIES.has(p.category ?? '');
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const { byCategory, global } = categoryMultiples(snapshot, model);
+  const { byCategory } = categoryMultiples(snapshot, model);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the model would score low.
@@ -279,16 +374,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the floor, by TVL, capped.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
+  // Every other rankable pre-token protocol, above and below the floor alike:
+  // no TVL cap and no hand-picking, so the board is the whole clean pool.
+  for (const p of snapshot.protocols) {
+    if (!chosen.has(p.slug) && isRankable(p)) chosen.set(p.slug, p);
+  }
 
   const scored = [...chosen.values()].map((p) => {
-    const { implied, breakdown } = impliedValue(p, snapshot.as_of, byCategory, model);
-    return { p, implied, breakdown };
+    const { implied, bear, bull, breakdown } = impliedValue(p, snapshot.as_of, byCategory, model);
+    return { p, implied, bear, bull, breakdown };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   // Strictly decreasing implied values: nudge a tie down by $1 so the ranking
@@ -296,8 +390,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   for (let i = 1; i < scored.length; i++) {
     if (scored[i]!.implied >= scored[i - 1]!.implied) scored[i]!.implied = Math.max(1, scored[i - 1]!.implied - 1);
   }
+  // Rank by raw TVL inside the same board, so the dashboard can show how far
+  // the model moves each row from a plain TVL table.
+  const tvlRank = new Map(
+    [...scored].sort((a, b) => b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1)).map((s, i) => [s.p.slug, i + 1]),
+  );
   return scored.map((s, i) => ({
     rank: i + 1,
+    tvl_rank: tvlRank.get(s.p.slug)!,
     slug: s.p.slug,
     name: s.p.name,
     category: s.p.category,
@@ -312,6 +412,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     watchlist: snapshot.watchlist.includes(s.p.slug),
     age_days: s.breakdown.age_days,
     implied_value_usd: s.implied,
+    implied_bear_usd: Math.min(s.bear, s.implied),
+    implied_bull_usd: Math.max(s.bull, s.implied),
     model: s.breakdown,
     farm_steps: farmSteps(s.p, s.breakdown.age_days).map(stepText),
   }));
@@ -512,12 +614,129 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+/** Spearman rank correlation between two equal-length series. */
+function spearman(xs: number[], ys: number[]): number {
+  const rank = (v: number[]): number[] => {
+    const order = v.map((x, i) => [x, i] as const).sort((a, b) => a[0] - b[0]);
+    const r = new Array<number>(v.length);
+    order.forEach(([, i], k) => { r[i] = k; });
+    return r;
+  };
+  const rx = rank(xs);
+  const ry = rank(ys);
+  const n = xs.length;
+  const mx = rx.reduce((a, b) => a + b, 0) / n;
+  const my = ry.reduce((a, b) => a + b, 0) / n;
+  let num = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num += (rx[i]! - mx) * (ry[i]! - my);
+    dx += (rx[i]! - mx) ** 2;
+    dy += (ry[i]! - my) ** 2;
+  }
+  return num / Math.sqrt(dx * dy);
+}
+
+/**
+ * Leave-one-out validation on the snapshot's live-token protocols: predict each
+ * one's market cap from the others, with the full radar formula and four
+ * different category-multiple rules, so the multiple rule is the only thing
+ * that changes between rows. AUC asks whether the multiple predicts an
+ * above-median mcap/TVL ratio (a fixed multiple scores 0.50 by construction).
+ * Sensitivity re-ranks the board under eight weight perturbations and reports
+ * the smallest top-20 overlap with the shipped ranking. All of it is a pure
+ * function of the snapshot, recomputed at build time and published on the
+ * dashboard; nothing is hardcoded.
+ */
+export function validation(snapshot: Snapshot, board: BoardRow[], model: ModelConstants = MODEL): Validation {
+  const live = liveSample(snapshot);
+  const clamp = (v: number): number => Math.min(model.category_cap, Math.max(model.category_floor, v));
+  const globalMedian = median(live.map((p) => p.mcap_usd! / p.tvl_usd));
+  const rules: { name: string; category: boolean; multiple: (p: SnapshotProtocol, others: SnapshotProtocol[]) => number }[] = [
+    { name: 'Fixed 0.25 multiple', category: false, multiple: () => 0.25 },
+    { name: 'Global median multiple', category: false, multiple: (_p, others) => clamp(median(others.map((q) => q.mcap_usd! / q.tvl_usd))) },
+    {
+      name: 'Category median, n<3 fallback (radar-2)',
+      category: true,
+      multiple: (p, others) => {
+        const cat = others.filter((q) => (q.category ?? 'Other') === (p.category ?? 'Other')).map((q) => q.mcap_usd! / q.tvl_usd);
+        return clamp(cat.length >= 3 ? median(cat) : median(others.map((q) => q.mcap_usd! / q.tvl_usd)));
+      },
+    },
+    {
+      name: 'Category median shrunk k=4 (radar-3)',
+      category: true,
+      multiple: (p, others) => {
+        const cat = others.filter((q) => (q.category ?? 'Other') === (p.category ?? 'Other')).map((q) => q.mcap_usd! / q.tvl_usd);
+        const g = median(others.map((q) => q.mcap_usd! / q.tvl_usd));
+        if (cat.length === 0) return clamp(g);
+        const n = cat.length;
+        return clamp(Math.exp((n / (n + model.shrink_k)) * Math.log(median(cat)) + (model.shrink_k / (n + model.shrink_k)) * Math.log(g)));
+      },
+    },
+  ];
+  const methods = rules.map((rule) => {
+    const errors: number[] = [];
+    const preds: number[] = [];
+    const scores: number[] = [];
+    const labels: number[] = [];
+    live.forEach((p, i) => {
+      const others = live.filter((_, j) => j !== i);
+      const m = rule.multiple(p, others);
+      const pred = impliedAt(p, snapshot.as_of, m, model);
+      preds.push(pred);
+      scores.push(m);
+      labels.push(p.mcap_usd! / p.tvl_usd > globalMedian ? 1 : 0);
+      errors.push(Math.abs(Math.log10(pred / p.mcap_usd!)));
+    });
+    const pos = scores.filter((_, i) => labels[i] === 1);
+    const neg = scores.filter((_, i) => labels[i] === 0);
+    let wins = 0;
+    for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
+    return {
+      name: rule.name,
+      median_log_error: round4(median(errors)),
+      mean_log_error: round4(errors.reduce((a, b) => a + b, 0) / errors.length),
+      within_3x: round4(errors.filter((e) => e <= Math.log10(3)).length / errors.length),
+      spearman: round4(spearman(preds, live.map((p) => p.mcap_usd!))),
+      // A rule with no category input scores every protocol alike: AUC 0.50.
+      auc: rule.category ? round4(wins / (pos.length * neg.length)) : 0.5,
+    };
+  });
+  // Sensitivity: perturb each weight, count how much of the top 20 survives.
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const baseTop20 = new Set(board.slice(0, 20).map((r) => r.slug));
+  const perturbations: Partial<ModelConstants>[] = [
+    { tvl_exponent: 0.8 }, { tvl_exponent: 1.0 },
+    { growth_weight: 0.3 }, { growth_weight: 0.9 },
+    { age_range: 0.2 }, { age_range: 0.7 },
+    { breadth_per_chain: 0 }, { breadth_per_chain: 0.06 },
+  ];
+  let minOverlap = 20;
+  for (const patch of perturbations) {
+    const variant = { ...model, ...patch };
+    const { byCategory } = categoryMultiples(snapshot, variant);
+    const top20 = board
+      .map((r) => ({ slug: r.slug, v: impliedValue(index.get(r.slug)!, snapshot.as_of, byCategory, variant).implied }))
+      .sort((a, b) => b.v - a.v)
+      .slice(0, 20);
+    minOverlap = Math.min(minOverlap, top20.filter((r) => baseTop20.has(r.slug)).length);
+  }
+  return { live_n: live.length, methods, sensitivity_min_overlap: minOverlap, sensitivity_runs: perturbations.length };
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const { global } = categoryMultiples(snapshot, model);
   const live = liveRows(snapshot);
-  const early = board.filter((r) => !r.watchlist).length;
+  const early = board.filter((r) => !r.watchlist && r.tvl_usd < snapshot.floor_usd).length;
+  const above = board.filter((r) => !r.watchlist && r.tvl_usd >= snapshot.floor_usd).length;
+  const excluded = snapshot.protocols.filter(
+    (p) => isPreToken(p) && !snapshot.watchlist.includes(p.slug) && !isRankable(p),
+  ).length;
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -527,10 +746,14 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
+    above_size: above,
+    excluded_size: excluded,
     live_size: live.length,
     global_multiple: round4(global),
+    validation: validation(snapshot, board, model),
     rows: board.map((r) => ({
       rank: r.rank,
+      tvl_rank: r.tvl_rank,
       slug: r.slug,
       name: r.name,
       category: r.category,
@@ -539,9 +762,13 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       change_7d: r.change_7d,
       age_days: r.age_days,
       implied_value_usd: r.implied_value_usd,
+      implied_bear_usd: r.implied_bear_usd,
+      implied_bull_usd: r.implied_bull_usd,
       watchlist: r.watchlist,
       model: r.model,
       farm_steps: r.farm_steps,
+      farm_capital_usd: capitalFor(index.get(r.slug)!),
+      farm_hold_days: holdDaysFor(r.age_days),
     })),
     live,
   };

@@ -140,6 +140,54 @@ th button:hover { color: var(--ink); }
 .risk { background: var(--amber-soft); border-radius: var(--radius-control); padding: var(--step-3) var(--step-4); font-size: 13px; color: var(--amber); }
 .nav-row { display: flex; justify-content: space-between; gap: var(--step-3); margin-top: var(--step-5); padding-top: var(--step-4); border-top: 1px solid var(--border); }
 .nav-row button { min-height: 36px; padding: 0 var(--step-4); border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); }
+/* Rank delta vs a plain TVL table, and the compare pin in each name cell. */
+.rank-cell { display: grid; gap: 2px; }
+.rank-cell b { font-weight: 600; }
+.delta { font-size: 11px; white-space: nowrap; }
+.compare-btn { margin-left: var(--step-2); padding: 0 var(--step-2); min-height: 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--muted); font-size: 11px; }
+.compare-btn:hover { border-color: var(--accent); color: var(--accent-ink); }
+.compare-btn.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.scenario-toggle[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+/* Scenario planner: weight sliders above the table. */
+.scenario { margin-bottom: var(--step-4); padding: var(--step-4) var(--step-5); display: grid; gap: var(--step-3); }
+.scenario-head { display: flex; align-items: start; gap: var(--step-4); }
+.scenario-head p { flex: 1; }
+.scenario-head .button { flex: none; }
+.sliders { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--step-4); }
+.slider { display: grid; gap: var(--step-1); }
+.slider span { color: var(--muted); font-size: 12px; }
+.slider input { width: 100%; accent-color: var(--accent); }
+.slider b { font-size: 13px; font-weight: 600; }
+/* Compare tray: docked bottom bar; shell gets bottom padding so it never
+   covers the pager. */
+.shell.has-tray { padding-bottom: 120px; }
+.tray { position: fixed; left: 50%; transform: translateX(-50%); bottom: var(--step-4); z-index: 9; display: flex; align-items: center; gap: var(--step-3); max-width: min(1240px, 94vw); padding: var(--step-3) var(--step-4); background: var(--surface); border: 1px solid var(--accent); border-radius: var(--radius-panel); box-shadow: 0 8px 28px rgba(22, 33, 28, 0.18); }
+.tray-label { font-family: var(--font-num); font-size: 12px; color: var(--accent-ink); font-weight: 600; white-space: nowrap; }
+.chip { display: inline-flex; align-items: center; gap: var(--step-2); padding: 2px var(--step-2) 2px var(--step-3); background: var(--accent-soft); border-radius: 12px; font-size: 13px; white-space: nowrap; }
+.chip button { border: 0; background: none; padding: 0 2px; color: var(--muted); font-size: 15px; line-height: 1; }
+.tray .button { min-height: 32px; white-space: nowrap; }
+.tray .button:disabled { opacity: 0.45; cursor: default; }
+.compare { width: min(880px, 94vw); max-height: 92vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-panel); padding: var(--step-5); }
+.compare::backdrop { background: rgba(22, 33, 28, 0.28); }
+.compare-table th[scope="row"] { color: var(--muted); font-weight: 500; }
+.compare-table tbody tr { height: auto; cursor: default; }
+.compare-table tbody tr:hover { background: transparent; }
+tr.highlight td { background: var(--accent-soft); font-weight: 600; }
+/* Detail waterfall: one bar per multiplier, centre is x1.00. */
+.waterfall { display: grid; gap: var(--step-2); margin-top: var(--step-4); }
+.factor { display: grid; grid-template-columns: 72px 1fr 64px; align-items: center; gap: var(--step-3); font-size: 12px; color: var(--muted); }
+.factor-track { position: relative; height: 8px; border-radius: 4px; background: #e3ebe6; }
+.factor-track::after { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--muted); opacity: 0.5; }
+.factor-track i { display: block; height: 100%; border-radius: 4px; }
+.factor-track i.up { background: var(--accent); }
+.factor-track i.down { background: var(--amber); }
+.factor b { text-align: right; color: var(--ink); }
+/* Bear/base/bull band on a log scale. */
+.band { margin-top: var(--step-4); display: grid; gap: var(--step-2); }
+.band-track { position: relative; height: 10px; border-radius: 5px; background: linear-gradient(90deg, var(--amber-soft), var(--accent-soft)); border: 1px solid var(--border); }
+.band-track i { position: absolute; top: -3px; bottom: -3px; width: 3px; margin-left: -1px; border-radius: 2px; background: var(--accent-ink); }
+.band-labels { display: flex; justify-content: space-between; font-family: var(--font-num); font-size: 12px; color: var(--muted); }
+.band-labels b { color: var(--accent-ink); }
 @media (max-width: 900px) {
   .shell { padding: var(--step-4); }
   .lede { grid-template-columns: 1fr; gap: var(--step-4); }
