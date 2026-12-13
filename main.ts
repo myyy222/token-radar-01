@@ -1,6 +1,6 @@
 // Token Radar entry (Node 22, standard library only).
 //
-// Reads the sealed snapshot, scores every pre-token protocol with radar-2 in
+// Reads the sealed snapshot, scores every pre-token protocol with radar-4 in
 // lib/model.ts, writes the ranked board to /output/board.json and the
 // dashboard's data to /output/data.js, copies dashboard/ and screenshots/ to
 // /output, and writes /output/dossier.json with the vendored make.fun library.

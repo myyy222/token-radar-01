@@ -1,4 +1,4 @@
-// Token Radar dashboard, model radar-3. It reads window.RADAR (written beside
+// Token Radar dashboard, model radar-4. It reads window.RADAR (written beside
 // dashboard/ by main.ts) and renders the ranked board, Top 3 cards, filters,
 // a sortable paged table, a compare tray, a scenario planner and a
 // per-protocol detail drawer with the model's five-factor breakdown, its
@@ -7,9 +7,9 @@
 // carries them; the page never regenerates them.
 //
 // implied = round( (TVL^0.9 x 1e6^0.1) x M_cat x G x A x B )
-//   M_cat = exp((n/(n+4)) ln(catMedian) + (4/(n+4)) ln(globalMedian)):
-//           the median mcap/TVL of the n live-token protocols in the same
-//           category, shrunk toward the global median in log space and
+//   M_cat = exp((n/(n+4)) ln(catGeoMean) + (4/(n+4)) ln(globalGeoMean)):
+//           the geometric mean mcap/TVL of the n live-token protocols in
+//           the same category, shrunk toward the global geometric mean and
 //           clamped to [0.05, 1.0]. The bear/bull band uses the peers'
 //           20th/80th percentile multiples, shrunk the same way.
 //   G = 1 + clamp(change_7d, -50, 80) / 100 x 0.6   (null: 1.0, flagged)
@@ -325,7 +325,7 @@
       });
       return el('div', { class: 'slider' }, el('span', { text: label }), input, out);
     }
-    var reset = el('button', { type: 'button', class: 'button', text: 'Reset to radar-3 weights', onclick: function () { state.scenario = null; state.page = 1; writeHash(); render(); } });
+    var reset = el('button', { type: 'button', class: 'button', text: 'Reset to radar-4 weights', onclick: function () { state.scenario = null; state.page = 1; writeHash(); render(); } });
     return el('section', { class: 'panel scenario', 'aria-label': 'Scenario planner' },
       el('div', { class: 'scenario-head' },
         el('h2', { text: 'Scenario planner' }),
@@ -411,7 +411,7 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: sRanks ? 'Scenario ranking: weights moved from radar-3, badges show rank change vs the shipped board. Select a row for its model and farm plan.' : 'Pre-token protocols, strongest implied value first. Rank badges show movement vs a plain TVL table. Select a row for its model and farm plan; + Compare pins it to the tray.' }),
+          el('caption', { class: 'sub', text: sRanks ? 'Scenario ranking: weights moved from radar-4, badges show rank change vs the shipped board. Select a row for its model and farm plan.' : 'Pre-token protocols, strongest implied value first. Rank badges show movement vs a plain TVL table. Select a row for its model and farm plan; + Compare pins it to the tray.' }),
           el('thead', null, el('tr', null,
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
@@ -552,7 +552,7 @@
           tbody
         )
       ),
-      el('p', { class: 'sub', text: 'Shrinkage beats the radar-2 hard cutoff on every metric and is the only rule with AUC above 0.50 and the best within-3x rate. A fixed multiple ranks market caps slightly better because TVL dominates, but it cannot tell a DEX from a lending protocol — the distinction this board exists to make. Sensitivity: under ' + v.sensitivity_runs + ' weight perturbations (±50% growth/age/breadth, TVL exponent 0.8–1.0), at least ' + v.sensitivity_min_overlap + ' of the top 20 stay in the top 20.' })
+      el('p', { class: 'sub', text: 'The geometric-mean shrinkage (radar-4) beats the median shrinkage (radar-3) and the radar-2 hard cutoff on every metric, and has the best within-3x rate. A fixed multiple ranks market caps slightly better because TVL dominates, but it cannot tell a DEX from a lending protocol — the distinction this board exists to make. Sensitivity: under ' + v.sensitivity_runs + ' weight perturbations (±50% growth/age/breadth, TVL exponent 0.8–1.0), at least ' + v.sensitivity_min_overlap + ' of the top 20 stay in the top 20.' })
     );
   }
 
@@ -564,7 +564,7 @@
       el('div', { class: 'formula' },
         'implied = round( (TVL^' + m.tvl_exponent + ' x 1e6^0.1) x M_cat x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.age_floor + ' + 0.45 x min(age_days, ' + m.age_cap_days + ') / ' + m.age_cap_days + ') x (1 + 0.03 x min(chains - 1, 5)) )'
       ),
-      el('p', { class: 'sub', text: 'M_cat is the median market cap / TVL of live-token protocols in the same category, shrunk toward the global median ' + DATA.global_multiple.toFixed(4) + ' in log space with weight n/(n+' + m.shrink_k + ') on the category (n = live peers; clamped to [0.05, 1.0]). The bear/bull band on each row uses the peers\' 20th/80th percentile multiples, shrunk the same way. TVL is compressed with a 0.9 power so size still leads but leaves room for category, growth and breadth to move a row — the rank badges show that movement against a plain TVL table. Age is the time since the protocol was first listed; a missing 7d growth or listing date is treated as neutral (x1.00) and flagged, never filled in. The 0.9 / 0.6 / 0.45 / 0.03 weights are model choices; the multiples are measured from the snapshot.' })
+      el('p', { class: 'sub', text: 'M_cat is the geometric mean market cap / TVL of live-token protocols in the same category, shrunk toward the global geometric mean ' + DATA.global_multiple.toFixed(4) + ' in log space with weight n/(n+' + m.shrink_k + ') on the category (n = live peers; clamped to [0.05, 1.0]). The bear/bull band on each row uses the peers\' 20th/80th percentile multiples, shrunk the same way. TVL is compressed with a 0.9 power so size still leads but leaves room for category, growth and breadth to move a row — the rank badges show that movement against a plain TVL table. Age is the time since the protocol was first listed; a missing 7d growth or listing date is treated as neutral (x1.00) and flagged, never filled in. The 0.9 / 0.6 / 0.45 / 0.03 weights are model choices; the multiples are measured from the snapshot.' })
     );
   }
 
@@ -580,7 +580,7 @@
     var m = row.model;
     var top = DATA.rows[0].implied_value_usd;
     var share = Math.round((row.implied_value_usd / top) * 100);
-    if (m.category_multiple >= 0.3) return 'Its category multiple ' + m.category_multiple.toFixed(4) + ' is near the top of the board, so a modest TVL of ' + fmtUsd(row.tvl_usd) + ' still buys rank ' + row.rank + ' at ' + share + '% of rank 1.';
+    if (m.category_multiple >= 0.3) return 'Its category multiple ' + m.category_multiple.toFixed(4) + ' is near the top of the board, lifting ' + fmtUsd(row.tvl_usd) + ' of TVL (TVL rank ' + row.tvl_rank + ') to rank ' + row.rank + ' at ' + share + '% of rank 1.';
     if (row.change_7d !== null && row.change_7d >= 20) return 'Its 7d growth of +' + row.change_7d.toFixed(1) + '% lifts it above larger protocols that shrank this week; it sits at rank ' + row.rank + ', ' + share + '% of rank 1.';
     if ((row.chains || []).length >= 10) return 'It runs on ' + row.chains.length + ' chains, wide multi-chain reach that lifts a mid-size TVL to rank ' + row.rank + ' at ' + share + '% of rank 1.';
     if (m.category_multiple <= 0.1) return 'Its TVL is large, but its category multiple is only ' + m.category_multiple.toFixed(4) + ' — live-token peers in this category trade cheap against TVL — so it sits at rank ' + row.rank + ' instead of higher.';
@@ -633,7 +633,7 @@
       el('div', { class: 'equation' },
         eqRow('TVL', fmtUsd(row.tvl_usd), null),
         eqRow('TVL adjusted (TVL^0.9 x 1e6^0.1)', fmtUsd(m.tvl_adj), null),
-        eqRow('Category multiple M_cat', 'x ' + m.category_multiple.toFixed(4), m.category_fallback ? 'no live peers in ' + (row.category || 'Other') + ': global median ' + DATA.global_multiple.toFixed(4) + ' used' : 'median of n=' + m.category_sample + ' live peers in ' + (row.category || 'Other') + ', shrunk toward global ' + DATA.global_multiple.toFixed(4) + ' with weight ' + m.category_sample + '/' + (m.category_sample + DATA.model.shrink_k)),
+        eqRow('Category multiple M_cat', 'x ' + m.category_multiple.toFixed(4), m.category_fallback ? 'no live peers in ' + (row.category || 'Other') + ': global geometric mean ' + DATA.global_multiple.toFixed(4) + ' used' : 'geometric mean of n=' + m.category_sample + ' live peers in ' + (row.category || 'Other') + ', shrunk toward global ' + DATA.global_multiple.toFixed(4) + ' with weight ' + m.category_sample + '/' + (m.category_sample + DATA.model.shrink_k)),
         eqRow('Growth G', 'x ' + m.growth_multiplier.toFixed(4), m.growth_unknown ? '7d growth not reported: neutral x1.00, not 0%' : 'raw ' + fmtPct(row.change_7d) + ', clamped to [-50, 80]'),
         eqRow('Age A', 'x ' + m.age_multiplier.toFixed(4), m.age_unknown ? 'listing date not reported: neutral x1.00' : fmtAge(m.age_days) + ' since first listed'),
         eqRow('Breadth B', 'x ' + m.breadth_multiplier.toFixed(4), (row.chains || []).length + ' chain' + ((row.chains || []).length === 1 ? '' : 's')),

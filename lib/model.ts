@@ -1,4 +1,4 @@
-// Token Radar, model radar-3.
+// Token Radar, model radar-4.
 //
 // The board ranks protocols that record no token, by an implied value computed
 // only from the sealed snapshot's own figures. No protocol name is special-cased:
@@ -7,14 +7,17 @@
 //
 //   implied = round( TVL_adj x M_cat x G x A x B )
 //   TVL_adj = TVL^0.9 x 1,000,000^0.1        (size, with diminishing returns)
-//   M_cat   = exp( (n/(n+4)) ln(catMedian) + (4/(n+4)) ln(globalMedian) )
-//             catMedian is the median mcap/TVL of the n live-token protocols
-//             in the same category; the log-space shrinkage toward the global
-//             median replaces radar-2's hard n<3 cutoff, and leave-one-out
-//             backtesting on the snapshot's 128 live protocols shows it beats
-//             the cutoff on median/mean log error, within-3x rate, Spearman
-//             rank correlation and AUC (see validation() below; the dashboard
-//             publishes the numbers). Clamped to [0.05, 1.0].
+//   M_cat   = exp( (n/(n+4)) ln(catGeoMean) + (4/(n+4)) ln(globalGeoMean) )
+//             catGeoMean is the geometric mean mcap/TVL of the n live-token
+//             protocols in the same category, shrunk toward the global
+//             geometric mean in log space (radar-3 shrank the category
+//             median the same way; radar-2 used a hard n<3 cutoff). The
+//             geometric mean is the centre that matches the log-space
+//             shrinkage: ratios are averaged in logs, not ranked. Leave-one-
+//             out backtesting on the snapshot's 128 live protocols shows it
+//             beats both earlier rules on median/mean log error, within-3x
+//             rate, Spearman rank correlation and AUC (see validation()
+//             below; the dashboard publishes the numbers). Clamped [0.05, 1].
 //   G       = 1 + clamp(change_7d, -50, 80) / 100 x 0.6
 //             (change_7d null: 1.0, flagged growth_unknown)
 //   A       = 0.85 + 0.45 x min(age_days, 1095) / 1095
@@ -54,7 +57,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** radar-3's constants. The dashboard prints them next to the formula. */
+/** radar-4's constants. The dashboard prints them next to the formula. */
 export interface ModelConstants {
   tvl_exponent: number;
   tvl_scale: number;
@@ -87,7 +90,7 @@ export const MODEL: ModelConstants = {
   shrink_k: 4,
 };
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 export const LIVE_ROWS = 24;
 
 export interface FarmStep {
@@ -213,6 +216,11 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** Geometric mean: the centre of ratios in log space, where shrinkage works. */
+function geoMean(values: number[]): number {
+  return Math.exp(values.reduce((a, v) => a + Math.log(v), 0) / values.length);
+}
+
 /** Whole days from `listedAt` to `asOf`; null when the listing date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
@@ -242,10 +250,11 @@ export function liveSample(snapshot: Snapshot): SnapshotProtocol[] {
 }
 
 /**
- * One multiple per category, shrunk toward the global median in log space:
- * M = exp((n/(n+k)) ln(catMedian) + (k/(n+k)) ln(globalMedian)), k = 4.
- * A category with many live peers keeps its own median; a category with one
- * peer is pulled most of the way to the global median instead of setting its
+ * One multiple per category, shrunk toward the global geometric mean in log
+ * space: M = exp((n/(n+k)) ln(catGeoMean) + (k/(n+k)) ln(globalGeoMean)),
+ * k = 4. A category with many live peers keeps its own geometric mean; a
+ * category with one peer is pulled most of the way to the global centre
+ * instead of setting its
  * own price or falling off a hard cutoff. The bear/bull band edges (20th and
  * 80th percentile of peer multiples) are shrunk with the same weight. Only
  * positive market caps count: a zero cap in the snapshot is a data quirk,
@@ -255,7 +264,7 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
   const live = liveSample(snapshot);
   const globalRatios = live.map((p) => p.mcap_usd! / p.tvl_usd);
   const clamp = (v: number): number => Math.min(model.category_cap, Math.max(model.category_floor, v));
-  const global = clamp(median(globalRatios));
+  const global = clamp(geoMean(globalRatios));
   const globalP20 = clamp(percentile(globalRatios, 0.2));
   const globalP80 = clamp(percentile(globalRatios, 0.8));
   const shrink = (catValue: number, globalValue: number, n: number): number =>
@@ -269,7 +278,7 @@ export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MO
       byCategory.set(cat, { multiple: global, p20: globalP20, p80: globalP80, sample: 0, fallback: true });
     } else {
       byCategory.set(cat, {
-        multiple: shrink(median(ratios), global, n),
+        multiple: shrink(geoMean(ratios), global, n),
         p20: shrink(percentile(ratios, 0.2), globalP20, n),
         p80: shrink(percentile(ratios, 0.8), globalP80, n),
         sample: n,
@@ -673,6 +682,17 @@ export function validation(snapshot: Snapshot, board: BoardRow[], model: ModelCo
         if (cat.length === 0) return clamp(g);
         const n = cat.length;
         return clamp(Math.exp((n / (n + model.shrink_k)) * Math.log(median(cat)) + (model.shrink_k / (n + model.shrink_k)) * Math.log(g)));
+      },
+    },
+    {
+      name: 'Category geometric mean shrunk k=4 (radar-4)',
+      category: true,
+      multiple: (p, others) => {
+        const cat = others.filter((q) => (q.category ?? 'Other') === (p.category ?? 'Other')).map((q) => q.mcap_usd! / q.tvl_usd);
+        const g = geoMean(others.map((q) => q.mcap_usd! / q.tvl_usd));
+        if (cat.length === 0) return clamp(g);
+        const n = cat.length;
+        return clamp(Math.exp((n / (n + model.shrink_k)) * Math.log(geoMean(cat)) + (model.shrink_k / (n + model.shrink_k)) * Math.log(g)));
       },
     },
   ];
